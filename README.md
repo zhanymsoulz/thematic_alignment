@@ -10,3 +10,6 @@ python notebook file for demonstration purposes
 
 input/
 input data with titles with aims & scopes section
+
+report/
+pdf file with report of the project
