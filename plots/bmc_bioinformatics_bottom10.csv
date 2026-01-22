@@ -1,0 +1,11 @@
+title,year,alignment_score,url
+P-TransUNet: an improved parallel network for medical image segmentation.,2023,0.13451633,https://pubmed.ncbi.nlm.nih.gov/37464322/
+EG-TransUNet: a transformer-based U-Net with enhanced and guided models for biomedical image segmentation.,2023,0.13528039,https://pubmed.ncbi.nlm.nih.gov/36882688/
+GPU-accelerated iterative reconstruction for limited-data tomography in CBCT systems.,2018,0.13834041,https://pubmed.ncbi.nlm.nih.gov/29764362/
+CRANet: a comprehensive residual attention network for intracranial aneurysm image classification.,2022,0.14582255,https://pubmed.ncbi.nlm.nih.gov/35931949/
+Sarcopenia negatively affects hip structure analysis variables in a group of Lebanese postmenopausal women.,2020,0.14704368,https://pubmed.ncbi.nlm.nih.gov/32164524/
+MRI-based brain tumor segmentation using FPGA-accelerated neural network.,2021,0.14988348,https://pubmed.ncbi.nlm.nih.gov/34493208/
+FLIR vs SEEK thermal cameras in biomedicine: comparative diagnosis through infrared thermography.,2020,0.15229554,https://pubmed.ncbi.nlm.nih.gov/32164529/
+Compressed sensing improved iterative reconstruction-reprojection algorithm for electron tomography.,2020,0.15385106,https://pubmed.ncbi.nlm.nih.gov/33203394/
+A lightweight hierarchical convolution network for brain tumor segmentation.,2022,0.15856028,https://pubmed.ncbi.nlm.nih.gov/36513986/
+ReCSAI: recursive compressed sensing artificial intelligence for confocal lifetime localization microscopy.,2022,0.1604075,https://pubmed.ncbi.nlm.nih.gov/36482307/

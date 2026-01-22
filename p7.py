@@ -21,6 +21,7 @@ Notes:
 import os
 import time
 import re
+import arxiv
 from typing import List, Optional
 
 import requests
@@ -48,9 +49,7 @@ CACHE_FILE = os.path.join(DATA_DIR, f"{re.sub(r'\\W+','_', JOURNAL_NAME).lower()
 # Aims & Scope: either fill AIMS_SCOPE_TEXT or set AIMS_SCOPE_URL to fetch automatically
 AIMS_SCOPE_TEXT = """
 npj Systems Biology and Applications considers all aspects of research covering computational and mathematical approaches to analysis and modeling of complex biological systems.
-
 The journal covers a broad range of topics including but not limited to: 
-
 Computational modeling of biological systems
 Application of systems biology approaches to disease modeling, pharmacology, drug discovery, biotechnology, and industry
 Network biology and interactome analysis
@@ -77,6 +76,12 @@ EMBED_BATCH_SIZE = 32
 # ---------------------------
 # Utilities
 # ---------------------------
+def norm_venue(s: str) -> str:
+    s = (s or "").strip().lower()
+    s = re.sub(r"\s+", " ", s)
+    s = re.sub(r"[^\w\s]", "", s)
+    return s
+
 
 def slugify(s: str) -> str:
     return re.sub(r"\\W+", "_", s).strip("_").lower()
@@ -110,25 +115,100 @@ def search_semantic_scholar(query: str, limit: int = 100, offset: int = 0, field
     if resp.status_code != 200:
         raise RuntimeError(f"Semantic Scholar API error {resp.status_code}: {resp.text}")
     return resp.json()
+# ---------------------------
+# Data collection (arXiv)
+# ---------------------------
+# pip install arxiv
+
+
+
+
+def collect_journal_abstracts_arxiv(
+    query: str,
+    start_year: int,
+    end_year: int,
+    max_results_total: int = 3000,
+) -> pd.DataFrame:
+    """
+    Collect arXiv papers (title/abstract/year/url) using the arxiv Python client.
+
+    IMPORTANT (conceptual): arXiv is not a journal database. This function collects
+    arXiv records matching a query. For journal-like filtering, prefer:
+      - arXiv category queries (e.g., cat:cs.LG)
+      - or journal_ref queries (coverage is incomplete): journal_ref:"JMLR"
+
+    Returns DataFrame with columns compatible with your pipeline:
+    paperId, title, abstract, year, venue, url, doi
+    """
+    ensure_data_dir()
+
+    client = arxiv.Client()
+    search = arxiv.Search(
+        query=query,
+        max_results=max_results_total,
+        sort_by=arxiv.SortCriterion.SubmittedDate,  # newest first
+    )
+
+    records = []
+    for r in tqdm(client.results(search), desc="arXiv fetch"):
+        y = r.published.year
+        if y < start_year:
+            # results are newest-first; once we pass below start_year we can stop
+            break
+        if y > end_year:
+            continue
+
+        records.append(
+            {
+                "paperId": r.entry_id,  # arXiv URL as stable id
+                "title": (r.title or "").strip(),
+                "abstract": (r.summary or "").replace("\n", " ").strip(),
+                "year": y,
+                "venue": "arXiv",
+                "url": r.entry_id,
+                "doi": None,
+            }
+        )
+
+    df = pd.DataFrame(records)
+
+    # Deduplicate
+    if len(df) > 0:
+        df = df.drop_duplicates(subset=["paperId"]).reset_index(drop=True)
+
+    return df
+
 
 
 def collect_journal_abstracts(journal_name: str, start_year: int, end_year: int, max_per_year: int = 500) -> pd.DataFrame:
-    """Collect abstracts for papers that list `journal_name` as venue (or match in metadata).
-
-    Returns a DataFrame with columns: paperId, title, abstract, year, venue, url, doi
+    """
+    Collect abstracts for papers actually published in `journal_name` by:
+    - fetching candidate results via search
+    - filtering strictly by venue match (normalized)
     """
     ensure_data_dir()
     all_records = []
-    fields = "paperId,title,abstract,year,venue,url,externalIds,venue"  # choose fields you need
+    fields = "paperId,title,abstract,year,venue,url,externalIds"
+
+    target = norm_venue(journal_name)
 
     for year in range(start_year, end_year + 1):
         print(f"Collecting year {year}...")
         offset = 0
-        collected = 0
-        pbar = tqdm(total=min(max_per_year, 2000), desc=f"{year}")
+        kept = 0
 
-        while collected < max_per_year:
-            query = f'{journal_name} {year}'
+        # Better candidate query than `journal_name year`
+        # Quotes reduce noise a lot.
+        query = f'"{journal_name}" {year}'
+
+        # We don't know how many we must scan to get max_per_year true matches,
+        # so we allow scanning more than max_per_year candidates.
+        scanned = 0
+        scan_limit = max_per_year * 10  # safety cap; increase if venue is rare/noisy
+
+        pbar = tqdm(total=max_per_year, desc=f"{year}")
+
+        while kept < max_per_year and scanned < scan_limit:
             try:
                 result = search_semantic_scholar(query, limit=SS_PAGE_SIZE, offset=offset, fields=fields)
             except RuntimeError as e:
@@ -136,49 +216,65 @@ def collect_journal_abstracts(journal_name: str, start_year: int, end_year: int,
                 time.sleep(10)
                 continue
 
-            papers = result.get("data") or result.get("papers") or []
-            if not papers :
+            papers = result.get("data") or []
+            if not papers:
                 break
 
             for p in papers:
-                # Only keep those with abstracts
+                scanned += 1
+
+                # strict venue filter
+                venue = p.get("venue") or ""
+                if norm_venue(venue) != target:
+                    continue
+
                 abstract = p.get("abstract")
                 if not abstract:
                     continue
-                # Basic normalization
-                venue = p.get("venue") or ""
 
-                record = {
-                    "paperId": p.get("paperId"),
-                    "title": p.get("title"),
-                    "abstract": abstract,
-                    "year": p.get("year"),
-                    "venue": venue,
-                    "url": p.get("url"),
-                    "doi": (p.get("externalIds") or {}).get("DOI"),
-                }
-                all_records.append(record)
-                collected += 1
+                all_records.append(
+                    {
+                        "paperId": p.get("paperId"),
+                        "title": p.get("title"),
+                        "abstract": abstract,
+                        "year": p.get("year"),
+                        "venue": venue,
+                        "url": p.get("url"),
+                        "doi": (p.get("externalIds") or {}).get("DOI"),
+                    }
+                )
+                kept += 1
                 pbar.update(1)
 
-                if collected >= max_per_year:
+                if kept >= max_per_year:
                     break
+
             if len(papers) < SS_PAGE_SIZE:
-                break  # no more pages
+                break
+
             offset += SS_PAGE_SIZE
-            # Respect rate limits
             time.sleep(0.2)
 
         pbar.close()
+        print(f"Year {year}: kept {kept} (scanned {scanned})")
 
     df = pd.DataFrame(all_records)
-    # Deduplicate by paperId or title+year
-    if "paperId" in df.columns:
+
+    if len(df) == 0:
+        print("\nWARNING: No papers collected after venue filtering.")
+        print("This usually means Semantic Scholar uses a different venue string.")
+        print("Run this once to see what's in the candidate venues:\n")
+        print("  - Temporarily comment out the venue filter and print df['venue'].value_counts().head(30)")
+        return df
+
+    # Deduplicate
+    if "paperId" in df.columns and df["paperId"].notna().any():
         df = df.drop_duplicates(subset=["paperId"]).reset_index(drop=True)
     else:
         df = df.drop_duplicates(subset=["title", "year"]).reset_index(drop=True)
 
     return df
+
 
 
 # ---------------------------
@@ -231,7 +327,7 @@ def analyze_and_plot(df: pd.DataFrame, score_col: str = "alignment_score", outpu
     plt.title("Distribution of alignment scores")
     plt.xlabel("Cosine similarity to Aims & Scope")
     plt.ylabel("Number of papers")
-    fn = os.path.join(output_prefix, "alignment_histogram.png")
+    fn = os.path.join(output_prefix, f"{slugify(JOURNAL_NAME)}_alignment_histogram.png")
     plt.savefig(fn, dpi=150)
     plt.close()
     print("Saved histogram to", fn)
@@ -244,7 +340,7 @@ def analyze_and_plot(df: pd.DataFrame, score_col: str = "alignment_score", outpu
         plt.title("Mean alignment score by year")
         plt.xlabel("Year")
         plt.ylabel("Mean alignment score")
-        fn = os.path.join(output_prefix, "alignment_by_year.png")
+        fn = os.path.join(output_prefix, f"{slugify(JOURNAL_NAME)}_alignment_by_year.png")
         plt.savefig(fn, dpi=150)
         plt.close()
         print("Saved yearly trend to", fn)
@@ -252,8 +348,8 @@ def analyze_and_plot(df: pd.DataFrame, score_col: str = "alignment_score", outpu
     # Top/bottom samples
     topk = df.nlargest(10, score_col)[["title", "year", score_col, "url"]]
     botk = df.nsmallest(10, score_col)[["title", "year", score_col, "url"]]
-    topk.to_csv(os.path.join(output_prefix, "top10.csv"), index=False)
-    botk.to_csv(os.path.join(output_prefix, "bottom10.csv"), index=False)
+    topk.to_csv(os.path.join(output_prefix, JOURNAL_NAME.strip().lower().replace(" ", "_") + "_top10.csv"), index=False)
+    botk.to_csv(os.path.join(output_prefix, JOURNAL_NAME.strip().lower().replace(" ", "_") + "_bottom10.csv"), index=False)
     print("Saved top10/bottom10 csvs")
 
 
@@ -261,17 +357,98 @@ def analyze_and_plot(df: pd.DataFrame, score_col: str = "alignment_score", outpu
 # Main pipeline
 # ---------------------------
 
+# def main():
+#     ensure_data_dir()
+
+#     # Step 0: load or fetch data
+#     if os.path.exists(CACHE_FILE):
+#         print("Loading cached corpus from", CACHE_FILE)
+#         df = pd.read_parquet(CACHE_FILE)
+#     else:
+#         print("Collecting articles from Semantic Scholar...")
+#         df = collect_journal_abstracts(JOURNAL_NAME, START_YEAR, END_YEAR, MAX_PER_YEAR)
+#         # Basic cleaning
+#         df["abstract"] = df["abstract"].fillna("").astype(str).map(clean_text)
+#         df.to_parquet(CACHE_FILE, index=False)
+#         print("Saved corpus to", CACHE_FILE)
+
+#     print(f"Corpus size: {len(df)} papers")
+
+#     # Step 1: ensure we have Aims & Scope
+#     global AIMS_SCOPE_TEXT
+#     if (not AIMS_SCOPE_TEXT or AIMS_SCOPE_TEXT.strip() == "") and AIMS_SCOPE_URL:
+#         print("Fetching Aims & Scope from URL (simple fetch, please verify manually)")
+#         try:
+#             r = requests.get(AIMS_SCOPE_URL, timeout=20)
+#             r.raise_for_status()
+#             # Very simple heuristic: take body text — user should replace this with a better selector
+#             text = re.sub(r"<[^>]+>", " ", r.text)
+#             AIMS_SCOPE_TEXT = text[:2000]
+#         except Exception as e:
+#             print("Failed to fetch Aims & Scope automatically:", e)
+
+#     if not AIMS_SCOPE_TEXT or AIMS_SCOPE_TEXT.strip() == "":
+#         print("AIMS_SCOPE_TEXT is empty. Please edit the top of this script and paste the journal's aims & scope.")
+#         return
+
+#     # Step 2: Build embedding model
+#     model = build_embedding_model()
+
+#     # Embed aims and abstracts
+#     print("Embedding Aims & Scope (may take a few seconds)...")
+#     aims_emb = embed_texts(model, [AIMS_SCOPE_TEXT])[0]
+
+#     print("Embedding abstracts...")
+#     abstracts = df["abstract"].tolist()
+#     emb = embed_texts(model, abstracts)
+
+#     # Step 3: Compute alignment scores
+#     scores = compute_alignment_scores(emb, aims_emb)
+#     df["alignment_score"] = scores
+#     # S = cosine_similarity(emb, aims_emb)
+#     # df["alignment_score"] = S.max(axis=1)
+
+
+#     # Step 4: Save and analyze
+#     out_csv = os.path.join(DATA_DIR, f"{slugify(JOURNAL_NAME)}_scored.csv")
+#     df.to_csv(out_csv, index=False)
+#     print("Saved scored corpus to", out_csv)
+
+#     analyze_and_plot(df)
+
+#     print("Done. Inspect the plots/CSV in the data/ and plots/ folders.")
+
+# ---------------------------
+# Main pipeline (ONLY change: fetch via arXiv)
+# ---------------------------
+
 def main():
     ensure_data_dir()
+
+    # ---- arXiv CONFIG ----
+    # Replace the Semantic Scholar JOURNAL_NAME-based fetching with an arXiv query.
+    #
+    # Examples:
+    # 1) Category proxy (recommended for arXiv): query = "cat:q-bio.QM" or "cat:cs.LG"
+    # 2) Journal ref (incomplete coverage): query = 'journal_ref:"JMLR"'
+    # 3) Keyword/topic query: query = '"systems biology" AND cat:q-bio.MN'
+    #
+    ARXIV_QUERY = 'cat:q-bio.QM'  # <-- CHANGE THIS
+
+    ARXIV_MAX_RESULTS_TOTAL = 5000  # total to scan (newest-first). Increase if needed.
 
     # Step 0: load or fetch data
     if os.path.exists(CACHE_FILE):
         print("Loading cached corpus from", CACHE_FILE)
         df = pd.read_parquet(CACHE_FILE)
     else:
-        print("Collecting articles from Semantic Scholar...")
-        df = collect_journal_abstracts(JOURNAL_NAME, START_YEAR, END_YEAR, MAX_PER_YEAR)
-        # Basic cleaning
+        print("Collecting articles from arXiv...")
+        df = collect_journal_abstracts_arxiv(
+            query=ARXIV_QUERY,
+            start_year=START_YEAR,
+            end_year=END_YEAR,
+            max_results_total=ARXIV_MAX_RESULTS_TOTAL,
+        )
         df["abstract"] = df["abstract"].fillna("").astype(str).map(clean_text)
         df.to_parquet(CACHE_FILE, index=False)
         print("Saved corpus to", CACHE_FILE)
@@ -285,14 +462,13 @@ def main():
         try:
             r = requests.get(AIMS_SCOPE_URL, timeout=20)
             r.raise_for_status()
-            # Very simple heuristic: take body text — user should replace this with a better selector
             text = re.sub(r"<[^>]+>", " ", r.text)
             AIMS_SCOPE_TEXT = text[:2000]
         except Exception as e:
             print("Failed to fetch Aims & Scope automatically:", e)
 
     if not AIMS_SCOPE_TEXT or AIMS_SCOPE_TEXT.strip() == "":
-        print("AIMS_SCOPE_TEXT is empty. Please edit the top of this script and paste the journal's aims & scope.")
+        print("AIMS_SCOPE_TEXT is empty. Please edit the top of this script and paste the aims & scope.")
         return
 
     # Step 2: Build embedding model
@@ -320,15 +496,6 @@ def main():
     print("Done. Inspect the plots/CSV in the data/ and plots/ folders.")
 
 
+
 if __name__ == "__main__":
     main()
-
-
-# ---------------------------
-# Dependencies (install in your venv)
-# ---------------------------
-# pip install --upgrade pip setuptools wheel
-# pip install requests pandas numpy tqdm scikit-learn sentence-transformers matplotlib
-# Optional (for better topic analysis): pip install bertopic
-# If you run on macOS Intel / Python 3.12, make sure torch is installed correctly if you plan to use GPU features
-# ---------------------------
